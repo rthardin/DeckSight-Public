@@ -210,6 +210,15 @@ Experiments (D-PHY settings where r04 differs from the Linux driver):
                       A2's EC-finish timeout from EC_TIMEOUT_MS (1000 ticks)
                       to STOCK_EC_TIMEOUT_MS (2000 ticks) for stock EC's
                       167-204 DCS blocks in state 0x13.
+  --irc-abl SPEC      EXPERIMENTAL (hardware-ABL prototype). Needs
+                      --bridge-start. On every cold boot and wake (after
+                      9F 01 + B4, before --panel-writes so panel-write can
+                      override live), writes group 12 IRC-GC C2 (DBV_SET0..2),
+                      C3 (APL_SET0..2), all nine full 54-byte flat gain tables
+                      C6-CE (GC0-GC8, 36 identical 11-bit taps each), enables
+                      C0 = 0x01, and restores 9F 01. SPEC is a preset
+                      (test-dim, hdr-band1, hdr) or custom
+                      d0,d1,d2:a0,a1,a2:g0,...,g8 (each int base 0).
   --stop-wait N      PHY_STOP_WAIT_TIME (DSI 0xA4 bits 8-15) = N instead of
                       0 (Linux dw-mipi-dsi: 0x20). The DSI set-up (0x0103)
                       builds 0xA4 from the lane count with the other bytes
@@ -639,6 +648,144 @@ TESTS_LIST_MAX = WRITES_LIST_MAX - 1
 TEST_MODE = WRITES_LIST + TESTS_LIST_MAX     # 0x13BD
 MODE_READS, MODE_DSC, MODE_SCALER = 0, 1, 2
 DSC_RECORD = 0xAE                 # --panel-tests: the DSC test's wake record (TEST_RECORD = the scaler's)
+IRC_RECORD = 0xAF                 # --irc-abl: write full flat Group 12 IRC-GC tables (C2, C3, C6-CE, C0=01)
+IRC_ABL_PRESETS = {
+    # Pin DBV2 (CC..CE) at all brightness levels so flat unity (0x400) vs ABL dimming (0x300/0x200)
+    # can be checked at 25% brightness without raising DBV.
+    "test-dim": (
+        (0x0000, 0x0000, 0x0000),
+        (0x20, 0x40, 0x80),
+        (0x400, 0x400, 0x400, 0x400, 0x400, 0x400, 0x400, 0x300, 0x200),
+    ),
+    # Zero ABL below 0x0A00; Band-1 peak up to 0x0DAA (~800 nits) tapering to ~0.75x code on full white.
+    "hdr-band1": (
+        (0x0A00, 0x0BE0, 0x0DAA),
+        (0x20, 0x58, 0xA0),
+        (0x400, 0x400, 0x400, 0x400, 0x3A0, 0x350, 0x400, 0x370, 0x300),
+    ),
+    # Zero ABL in SDR (<= 0x0A00), tapering smoothly at high DBV (0x0C80 / 0x0F80) so small
+    # highlights stay 1.0x while full white caps safely near ~460-500 nits.
+    "hdr": (
+        (0x0A00, 0x0C80, 0x0F80),
+        (0x20, 0x58, 0xA0),
+        (0x400, 0x400, 0x400, 0x400, 0x390, 0x330, 0x400, 0x350, 0x2D0),
+    ),
+}
+
+
+def parse_irc_abl(spec):
+    """Parse --irc-abl preset name or 'd0,d1,d2:a0,a1,a2:g0..g8' into (dbv_sets, apl_sets, gains)."""
+    if spec in IRC_ABL_PRESETS:
+        return IRC_ABL_PRESETS[spec]
+    parts = spec.split(":")
+    if len(parts) != 3:
+        raise PatchError(f"--irc-abl must be a preset ({', '.join(IRC_ABL_PRESETS)}) or "
+                         "dbv0,dbv1,dbv2:apl0,apl1,apl2:g0,g1,g2,g3,g4,g5,g6,g7,g8")
+    try:
+        dbv_sets = tuple(int(x.strip(), 0) for x in parts[0].split(","))
+        apl_sets = tuple(int(x.strip(), 0) for x in parts[1].split(","))
+        gains = tuple(int(x.strip(), 0) for x in parts[2].split(","))
+    except ValueError as error:
+        raise PatchError(f"bad integer in --irc-abl {spec!r}: {error}") from error
+    if len(dbv_sets) != 3 or not all(0 <= d <= 0x1FFF for d in dbv_sets):
+        raise PatchError(f"--irc-abl DBV thresholds must be 3 values in 0..0x1FFF, got {dbv_sets}")
+    if len(apl_sets) != 3 or not all(0 <= a <= 0xFF for a in apl_sets):
+        raise PatchError(f"--irc-abl APL thresholds must be 3 values in 0..0xFF, got {apl_sets}")
+    if len(gains) != 9 or not all(0 <= g <= 0x7FF for g in gains):
+        raise PatchError(f"--irc-abl gains must be 9 values in 0..0x7FF, got {gains}")
+    return dbv_sets, apl_sets, gains
+
+
+def _irc_abl_asm(spec):
+    """--irc-abl: IRC_RECORD handler. Writes group 12 C2, C3, all nine full
+    54-byte flat gain tables C6-CE (36 identical 11-bit taps each), enables
+    IRC-GC (C0 = 0x01), and restores page 1 (9F 01). Preserves R4/R5."""
+    dbv_sets, apl_sets, gains = parse_irc_abl(spec)
+    c2_bytes = bytes(b for d in dbv_sets for b in (((d >> 1) >> 8) & 0x07, (d >> 1) & 0xFF))
+    c3_bytes = bytes(apl_sets)
+    c2_padded = (bytes([0xC2]) + c2_bytes + b"\0")
+    c3_padded = (bytes([0xC3]) + c3_bytes)
+    pairs = bytes(b for g in gains for b in (((g & 0x700) >> 4) | ((g & 0x700) >> 8), g & 0xFF))
+
+    def _emit_fixed_pkt(data, pkt_len):
+        assert len(data) % 4 == 0
+        lines = [f"                mov   r0, #{GEN_PLD_DATA:#04x}"]
+        for b in data:
+            lines.append("                clr   a" if b == 0 else f"                mov   a, #{b:#04x}")
+            lines.append("                lcall irc_put")
+        lines.append(_header_asm(0x39, pkt_len, 0, 0))
+        lines.append("                lcall irc_wait")
+        return "\n".join(lines)
+
+    return f"""
+    ; --irc-abl ({spec}): 9F 0C, C2, C3, C6-CE (flat 54B each), C0=01, 9F 01
+    rs_irc:
+{_header_asm(0x15, 0x9F, 0x0C, 0)}
+                lcall irc_wait
+{_emit_fixed_pkt(c2_padded, 7)}
+{_emit_fixed_pkt(c3_padded, 4)}
+                mov   r2, #0
+    irc_tbl:    mov   a, r2
+                rl    a
+                mov   dptr, #irc_tables
+                movc  a, @a+dptr
+                mov   r6, a
+                mov   a, r2
+                rl    a
+                inc   a
+                movc  a, @a+dptr
+                mov   r7, a
+                mov   r0, #{GEN_PLD_DATA:#04x}
+                mov   a, r2
+                add   a, #0xc6
+                lcall irc_put
+                mov   r3, #18
+    irc_pair:   mov   a, r6
+                lcall irc_put
+                mov   a, r7
+                lcall irc_put
+                mov   a, r7
+                lcall irc_put
+                djnz  r3, irc_pair
+                clr   a
+                lcall irc_put
+{_header_asm(0x39, 55, 0, 0)}
+                lcall irc_wait
+                inc   r2
+                cjne  r2, #9, irc_tbl
+{_header_asm(0x15, 0xC0, 0x01, 0)}
+                lcall irc_wait
+{_header_asm(0x15, 0x9F, 0x01, 0)}
+                lcall irc_wait
+                ljmp  rs_next
+
+    ; write one payload byte A to DSI_PAGE:R0 (R0 cycles 0x70..0x73).
+    ; Before lane 0x70, wait (bounded) while payload FIFO is full (bit 3).
+    ; Preserves R2-R7; uses A, B, R0, R1, DPTR.
+    irc_put:    cjne  r0, #{GEN_PLD_DATA:#04x}, ip_lane
+                push  acc
+                mov   b, #16
+                mov   r1, #0
+    ip_full:    mov   dptr, #{DSI_PAGE << 8 | CMD_PKT_STATUS:#06x}
+                movx  a, @dptr
+                jnb   acc.3, ip_room
+                djnz  r1, ip_full
+                djnz  b, ip_full
+    ip_room:    pop   acc
+    ip_lane:    mov   dph, #{DSI_PAGE:#04x}
+                mov   dpl, r0
+                movx  @dptr, a
+                inc   r0
+                cjne  r0, #{GEN_PLD_DATA + 4:#04x}, ip_done
+                mov   r0, #{GEN_PLD_DATA:#04x}
+    ip_done:    ret
+
+    irc_wait:   lcall ps_fifo
+                ljmp  wait_tick
+
+    irc_tables:
+    db {", ".join(f"{b:#04x}" for b in pairs)}
+"""
 WHEN_INIT, WHEN_BEFORE_SLEEP_OUT, WHEN_AFTER_DISPLAY_ON = 0, 1, 2
 READS_SKIP = 0x137E
 SLEEP_OUT = (GEN_HDR, 0x1105)
@@ -3138,7 +3285,11 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                         probe=False, scaler=False, dsc=False, reads=False, dimming=True, writes=False,
                         osc=None, test_levels=False, diag=False, top=DBV_MAX, raw=False, tests=False,
                         bottom=DBV_MIN, elvss=None, harden=False, wake_fixes=False,
-                        ec_timeout_ms=EC_TIMEOUT_MS):
+                        ec_timeout_ms=EC_TIMEOUT_MS, irc_abl=None):
+    if irc_abl is not None:
+        parse_irc_abl(irc_abl)
+        if not (start and sleep):
+            raise PatchError("--irc-abl needs --bridge-start (so every cold boot and wake sends the tables)")
     if wake_fixes and not (follow and sleep and wake and linux and valve and only):
         raise PatchError("--wake-fixes is built on the --valve-only design with sleep and the safety net (Fix v3.7)")
     if harden and not (brightness and raw and writes and reads and diag):
@@ -3193,6 +3344,10 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
     bl_dispatch = f"""cjne  r1, #{BL_RECORD:#04x}, rs_notbl
                 ljmp  rs_bl
     rs_notbl:   """ if brightness else ""
+    if irc_abl is not None:
+        bl_dispatch += f"""cjne  r1, #{IRC_RECORD:#04x}, rs_notirc
+                ljmp  rs_irc
+    rs_notirc:  """
     if writes:
         bl_dispatch += f"""cjne  r1, #{WRITES_RECORD:#04x}, rs_notpw
                 ljmp  rs_pw
@@ -3448,11 +3603,14 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
             records.insert(at, (DSC_RECORD, 0))
         return "\n" + _table_asm(records, label)
     def with_writes(records):     # E29: the same place as E16's record; E30's CE 22 just before it
-        if writes:
+        if writes or irc_abl is not None:
             records = list(records)
             at = _dsc_record_at(records)
-            records[at:at] = (osc_records(osc) if osc is not None else []) + [(WRITES_RECORD, WHEN_INIT)]
-            if diag:              # E34: the other two slots
+            extra = [(IRC_RECORD, 0)] if irc_abl is not None else []
+            if writes:
+                extra += (osc_records(osc) if osc is not None else []) + [(WRITES_RECORD, WHEN_INIT)]
+            records[at:at] = extra
+            if writes and diag:   # E34: the other two slots
                 if records.count(SLEEP_OUT) != 1 or records.count(DISPLAY_ON) != 1:
                     raise PatchError("expected one sleep out and one display on")
                 records.insert(records.index(DISPLAY_ON) + 1, (WRITES_RECORD, WHEN_AFTER_DISPLAY_ON))
@@ -3584,6 +3742,8 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
         source = _panel_probe(source, scaler, dsc, reads, writes, diag, tests)
     if writes:
         source += _writes_asm(diag, TESTS_LIST_MAX if tests else WRITES_LIST_MAX)
+    if irc_abl is not None:
+        source += _irc_abl_asm(irc_abl)
     if start:
         if not (valve and only and linux):
             raise PatchError("--bridge-start needs the --valve-only design")
@@ -3708,7 +3868,11 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
           brightness_max=None, brightness_raw=False, panel_tests=False, brightness_min=None,
           own_edid=False, edid_name=None, edid_modes=None, edid_colour=None,
           brightness_measured=False, edid_peak=None, hbm1=False, elvss_offset=None,
-          hardening=False, wake_fixes=False, own_panel_table=False) -> Image:
+          hardening=False, wake_fixes=False, own_panel_table=False, irc_abl=None) -> Image:
+    if irc_abl is not None:
+        parse_irc_abl(irc_abl)
+        if not bridge_start:
+            raise PatchError("--irc-abl needs --bridge-start (so every cold boot and wake sends the tables)")
     if own_panel_table and not (own_edid and bridge_start and advertise_hbr2 and hardening):
         raise PatchError("--own-panel-table needs --own-edid, --bridge-start, --advertise-hbr2 and --hardening "
                          "(stock BIOS also sends LCD EDID, 1.62 Gbps caps and LCD DCS init)")
@@ -3840,7 +4004,8 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                              bottom=DBV_MIN if brightness_min is None else brightness_min,
                                              elvss=elvss_offset, harden=hardening,
                                              wake_fixes=wake_fixes,
-                                             ec_timeout_ms=STOCK_EC_TIMEOUT_MS if own_panel_table else EC_TIMEOUT_MS)   # + counters
+                                             ec_timeout_ms=STOCK_EC_TIMEOUT_MS if own_panel_table else EC_TIMEOUT_MS,
+                                             irc_abl=irc_abl)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
@@ -3969,6 +4134,10 @@ def main(argv=None):
                              "--own-edid, --bridge-start, --advertise-hbr2 and --hardening, clear 0x01:0x92, write "
                              "r04's panel timing table (0x01:0x9D-0xB1, 0x9E last) before TABLE_LOAD and HPD, and "
                              f"extend A2's EC wait to {STOCK_EC_TIMEOUT_MS} ticks")
+    parser.add_argument("--irc-abl", metavar="SPEC",
+                        help="experimental (hardware-ABL prototype): with --bridge-start, write full 54-byte flat "
+                             f"Group 12 IRC-GC tables (C2, C3, C6-CE, C0=01) on every cold boot and wake. Preset "
+                             f"({', '.join(IRC_ABL_PRESETS)}) or custom dbv0,dbv1,dbv2:apl0,apl1,apl2:g0..g8")
     parser.add_argument("--edid-name", metavar="TEXT",
                         help=f"with --own-edid: the EDID's monitor name (max {EDID_NAME_MAX} characters)")
     parser.add_argument("--edid-modes", metavar="HZ,HZ,...",
@@ -4019,7 +4188,7 @@ def main(argv=None):
                       brightness_measured=args.brightness_measured, edid_peak=args.edid_peak,
                       hbm1=args.hbm1, elvss_offset=args.elvss_offset,
                       hardening=args.hardening, wake_fixes=args.wake_fixes,
-                      own_panel_table=args.own_panel_table)
+                      own_panel_table=args.own_panel_table, irc_abl=args.irc_abl)
     except PatchError as error:
         sys.exit(f"error: {error}")
     data = bytes(image.data)

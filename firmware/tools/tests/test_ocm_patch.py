@@ -4657,6 +4657,163 @@ class FixV38(WakeFixes, NoDimmingStart):
 for _name, _why in FixV38.CHANGED.items():
     setattr(FixV38, _name, None)
 
+class IrcAblPrototype(unittest.TestCase):
+    """--irc-abl: write full 54-byte flat Group 12 IRC-GC tables on every cold boot and wake."""
+
+    BASE_OPTS = dict(bridge.FIX_V3_OPTIONS, own_panel_table=True)
+
+    @classmethod
+    def setUpClass(cls):
+        with open(STOCK, "rb") as f:
+            cls.stock = f.read()
+
+    @staticmethod
+    def _expected_packets(spec):
+        dbv_sets, apl_sets, gains = ocm_patch.parse_irc_abl(spec)
+        pkts = [(0x15, 0x0C9F15, b"")]
+        c2 = bytes([0xC2]) + bytes(b for d in dbv_sets for b in (((d >> 1) >> 8) & 0x07, (d >> 1) & 0xFF))
+        pkts.append((0x39, 0x0739, c2.ljust(8, b"\0")))
+        c3 = bytes([0xC3]) + bytes(apl_sets)
+        pkts.append((0x39, 0x0439, c3))
+        for i, g in enumerate(gains):
+            b0 = ((g & 0x700) >> 4) | ((g & 0x700) >> 8)
+            lo = g & 0xFF
+            body = bytes([0xC6 + i]) + bytes([b0, lo, lo]) * 18
+            pkts.append((0x39, (55 << 8) | 0x39, body.ljust(56, b"\0")))
+        pkts.append((0x15, 0x01C015, b""))
+        pkts.append((0x15, 0x019F15, b""))
+        return pkts
+
+    @staticmethod
+    def _run_table(image, asleep, writes_list=b"", fifo_busy_polls=0):
+        data = image.finish()
+        cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+        cpu.sfr[0x81] = 0xEF
+        cpu.xdata = bytearray(0x10000)
+        cpu.xdata[ocm_patch.ASLEEP] = asleep
+        cpu.xdata[ocm_patch.HOLD] = 2 if asleep == 0 else 0
+        cpu.xdata[0xC004] = 1
+        cpu.xdata[0xC034] = 0
+        cpu.xdata[0xC074] = 0x05  # TX/RX FIFOs empty
+        if writes_list:
+            cpu.xdata[ocm_patch.WRITES_SELECT] = 0xFF
+            cpu.xdata[ocm_patch.WRITES_LIST:ocm_patch.WRITES_LIST + len(writes_list)] = writes_list
+        cpu.hooks[image.labels["wait_tick"]] = lambda c: None
+
+        pld = bytearray(4)
+        hdr = bytearray(4)
+        captured = []
+        busy_left = {"n": 0}
+
+        class WatchXdata(bytearray):
+            def __setitem__(self, k, v):
+                if isinstance(k, int):
+                    if 0xC070 <= k <= 0xC073:
+                        pld[k - 0xC070] = v
+                        if k == 0xC073:
+                            word_log.append(bytes(pld))
+                            if fifo_busy_polls:
+                                busy_left["n"] = fifo_busy_polls
+                    elif 0xC06C <= k <= 0xC06F:
+                        hdr[k - 0xC06C] = v
+                        if k == 0xC06F:
+                            dt = hdr[0]
+                            val = int.from_bytes(hdr, "little")
+                            if dt == 0x39:
+                                n_words = ((hdr[1] | (hdr[2] << 8)) + 3) // 4
+                                payload = b"".join(word_log[-n_words:])
+                                word_log.clear()
+                                captured.append((dt, val, payload))
+                            else:
+                                captured.append((dt, val, b""))
+                super().__setitem__(k, v)
+
+            def __getitem__(self, k):
+                if k == 0xC074 and busy_left["n"] > 0:
+                    busy_left["n"] -= 1
+                    return 0x0D  # bit 3 PLD_W_FULL set
+                return super().__getitem__(k)
+
+        word_log = []
+        cpu.xdata = WatchXdata(cpu.xdata)
+        max_sp = [0xEF]
+        orig_step = cpu.step
+
+        def traced_step():
+            orig_step()
+            if cpu.sfr[0x81] > max_sp[0]:
+                max_sp[0] = cpu.sfr[0x81]
+
+        cpu.step = traced_step
+        cpu.call(image.labels["restart"], 500_000)
+        return captured, max_sp[0], cpu.xdata[0xC034]
+
+    def test_parse_irc_abl_presets_and_custom(self):
+        for name in ("test-dim", "hdr-band1", "hdr"):
+            d, a, g = ocm_patch.parse_irc_abl(name)
+            self.assertEqual((len(d), len(a), len(g)), (3, 3, 9))
+        self.assertEqual(
+            ocm_patch.parse_irc_abl("0xA00,0xC00,0xE00:32,80,160:0x400,0x400,0x400,0x400,0x380,0x320,0x400,0x360,0x2E0"),
+            ((0xA00, 0xC00, 0xE00), (32, 80, 160), (0x400, 0x400, 0x400, 0x400, 0x380, 0x320, 0x400, 0x360, 0x2E0)),
+        )
+        for bad in ("unknown", "0:0:0", "0,0:0,0,0:0,0,0,0,0,0,0,0,0",
+                    "0,0,0x2000:0,0,0:0,0,0,0,0,0,0,0,0",
+                    "0,0,0:0,0,256:0,0,0,0,0,0,0,0,0",
+                    "0,0,0:0,0,0:0,0,0,0,0,0,0,0,0x800",
+                    "notint,0,0:0,0,0:0,0,0,0,0,0,0,0,0"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ocm_patch.PatchError):
+                    ocm_patch.parse_irc_abl(bad)
+
+    def test_validation_and_fix_v38_unchanged(self):
+        ref = ocm_patch.build(self.stock, **bridge.FIX_V3_OPTIONS).finish()
+        self.assertEqual(hashlib.sha256(ref).hexdigest(), bridge.FIX_V3_SHA256)
+        with self.assertRaisesRegex(ocm_patch.PatchError, "--bridge-start"):
+            ocm_patch.build(self.stock, panel_restart=True, irc_abl="hdr")
+        img = ocm_patch.build(self.stock, **dict(self.BASE_OPTS, irc_abl="hdr"))
+        data = img.finish()
+        self.assertEqual(bridge.check_image(data), [])
+        self.assertGreater(img.free, 8000)
+
+    def test_emulated_restart_and_wake_emit_exact_flat_tables(self):
+        for spec in ("hdr", "test-dim"):
+            img = ocm_patch.build(self.stock, **dict(self.BASE_OPTS, irc_abl=spec))
+            expected = self._expected_packets(spec)
+            for asleep in (0, 1):
+                with self.subTest(spec=spec, asleep=asleep):
+                    pkts, max_sp, mode_cfg = self._run_table(img, asleep)
+                    self.assertEqual(mode_cfg, 0)
+                    self.assertLessEqual(max_sp, 0xEF + 8)
+                    start = pkts.index((0x15, 0x0C9F15, b""))
+                    self.assertEqual(pkts[start:start + len(expected)], expected)
+                    self.assertEqual(pkts[-1], (0x05, 0x2905, b""))
+
+    def test_panel_writes_override_after_irc_abl(self):
+        img = ocm_patch.build(self.stock, **dict(self.BASE_OPTS, irc_abl="hdr"))
+        # Custom host list: 9F 0C, C0 00 (turns IRC-GC back off after rs_irc)
+        wlist = ocm_patch.encode_writes([(12, 0xC0, (0x00,))], ocm_patch.TESTS_LIST_MAX)
+        pkts, max_sp, _ = self._run_table(img, asleep=1, writes_list=wlist)
+        expected = self._expected_packets("hdr")
+        start = pkts.index((0x15, 0x0C9F15, b""))
+        self.assertEqual(pkts[start:start + len(expected)], expected)
+        after = pkts[start + len(expected):start + len(expected) + 3]
+        self.assertEqual(after, [
+            (0x15, 0x0C9F15, b""),
+            (0x39, 0x0239, bytes([0xC0, 0x00, 0x00, 0x00])),
+            (0x15, 0x019F15, b""),
+        ])
+        self.assertLessEqual(max_sp, 0xEF + 8)
+
+    def test_fifo_backpressure_preserves_every_byte(self):
+        img = ocm_patch.build(self.stock, **dict(self.BASE_OPTS, irc_abl="hdr"))
+        expected = self._expected_packets("hdr")
+        pkts, max_sp, mode_cfg = self._run_table(img, asleep=0, fifo_busy_polls=3)
+        self.assertEqual(mode_cfg, 0)
+        self.assertLessEqual(max_sp, 0xEF + 8)
+        start = pkts.index((0x15, 0x0C9F15, b""))
+        self.assertEqual(pkts[start:start + len(expected)], expected)
+
+
 def wanted(case):
     """False for a test a class only inherits when it is marked OWN_ONLY (a build that
     doesn't ship: its own tests still run; the inherited ones run in the classes that do)."""
