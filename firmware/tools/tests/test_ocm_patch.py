@@ -4815,6 +4815,61 @@ class IrcAblPrototype(unittest.TestCase):
         start = pkts.index((0x15, 0x0C9F15, b""))
         self.assertEqual(pkts[start:start + len(expected)], expected)
 
+    def test_extended_800nit_band1_hdr_build_and_bl_lookup(self):
+        # Without --irc-abl, 0x0DAA and 800-nit EDID peak are still rejected
+        with self.assertRaisesRegex(ocm_patch.PatchError, "--brightness-max"):
+            ocm_patch.build(self.stock, **dict(self.BASE_OPTS, brightness_max=0x0DAA))
+        with self.assertRaisesRegex(ocm_patch.PatchError, "--edid-peak"):
+            ocm_patch.build(self.stock, **dict(self.BASE_OPTS, edid_peak=800))
+
+        opts = dict(self.BASE_OPTS, irc_abl="hdr-band1", brightness_max=0x0DAA,
+                    edid_peak=800, name="DeckSight v3.8hdr")
+        img = ocm_patch.build(self.stock, **opts)
+        data = img.finish()
+        self.assertEqual(bridge.check_image(data), [])
+        self.assertGreater(img.free, 8000)
+
+        # EDID max CLL / max FALL both encode 800 nits (code 128 -> driver_max_nits == 800)
+        code = ocm_patch.edid_peak_code(800)
+        self.assertEqual(code, 128)
+        self.assertEqual(ocm_patch.driver_max_nits(code), 800)
+        edid_addr = next(a for a, _, _, why in img.changes if why.startswith("own EDID: the 256 bytes"))
+        edid = data[edid_addr:edid_addr + 256]
+        self.assertEqual(edid[ocm_patch.EDID_HDR_BLOCK + 4], code)
+        self.assertEqual(edid[ocm_patch.EDID_HDR_BLOCK + 5], code)
+
+        # Verify FIX_V3_SHA256 stays unchanged
+        ref = ocm_patch.build(self.stock, **bridge.FIX_V3_OPTIONS).finish()
+        self.assertEqual(hashlib.sha256(ref).hexdigest(), bridge.FIX_V3_SHA256)
+
+        # Expected 1024-mN brightness table
+        table = ocm_patch.brightness_table(
+            gamma=(ocm_patch.MEASURED, 800), top=0x0DAA, bottom=0x0005,
+            step=1024, max_top=ocm_patch.DBV_BAND1_MAX,
+        )
+        self.assertEqual(table[0], 0x0005)
+        self.assertEqual(table[800_000 >> 10], 0x0DAA)
+        self.assertEqual(table[-1], 0x0DAA)
+        self.assertEqual(table, sorted(table))
+
+        # Emulate bl_send across the 1024-mN table range and raw mode
+        def run_bl(level_u32):
+            cpu = Cpu(data + b"\xff" * (0x10000 - len(data)))
+            cpu.sfr[0x81] = 0xEF
+            cpu.xdata = bytearray(0x10000)
+            cpu.xdata[ocm_patch.ENABLE] = 0
+            cpu.xdata[ocm_patch.BL_CONTROL] = 1
+            cpu.xdata[ocm_patch.BL_LEVEL:ocm_patch.BL_LEVEL + 4] = level_u32.to_bytes(4, "little")
+            cpu.call(img.labels["bl_send"], 50_000)
+            self.assertEqual(cpu.xdata[0xC070], 0x51)
+            self.assertEqual(cpu.xdata[0xC073], 0x00)
+            return (cpu.xdata[0xC071] << 8) | cpu.xdata[0xC072]
+
+        for millinits in (1, 1023, 1024, 150_000, 400_000, 520_000, 800_000, 1_048_575, 0xFFFFFFFF):
+            with self.subTest(millinits=millinits):
+                self.assertEqual(run_bl(millinits), table[min(millinits >> 10, len(table) - 1)])
+        self.assertEqual(run_bl((ocm_patch.RAW_MARK << 24) | 0x0DAA), 0x0DAA)
+
 
 def wanted(case):
     """False for a test a class only inherits when it is marked OWN_ONLY (a build that

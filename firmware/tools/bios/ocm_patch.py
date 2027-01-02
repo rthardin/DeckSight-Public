@@ -373,6 +373,7 @@ WRCTRL_NO_DIMMING = (GEN_HDR, 0x61 << 16 | 0x53 << 8 | 0x15)
 WRCTRL_HBM1 = (GEN_HDR, 0xE0 << 16 | 0x53 << 8 | 0x15)
 HBM1 = "hbm1"                     # restart_records' dimming value for 53 E0
 DBV_HBM1_SAFE = 0x0B80            # only the option's limit: 2026-12-19 it did give bars on full white
+DBV_BAND1_MAX = 0x0DAA            # top of Band 1 (-3.0 V, < 0x0DBB): HW-verified bar-free on full white with --irc-abl + 8B
 # --elvss-offset (E40): 51h's fifth byte (datasheet p.169). The wake's 51 09 00 00 00 00 is a long write: payload
 # word 51 09 00 00, then 00 00 (the fifth parameter is the second word's byte 1), then the header (6 bytes, 39).
 # test elvss, 2026-12-19/20: 84-8C fine, 8D/8E wrong when dim, 8F bars; C4/C8 (sign bit) add load. 8A/8B: full
@@ -657,11 +658,12 @@ IRC_ABL_PRESETS = {
         (0x20, 0x40, 0x80),
         (0x400, 0x400, 0x400, 0x400, 0x400, 0x400, 0x400, 0x300, 0x200),
     ),
-    # Zero ABL below 0x0A00; Band-1 peak up to 0x0DAA (~800 nits) tapering to ~0.75x code on full white.
+    # Zero ABL below 0x0A00; Band-1 peak up to 0x0DAA (~800 nits) tapering earlier across APL
+    # (12.5% / 31% / 56%) to avoid any 50-65% mid-APL power hump.
     "hdr-band1": (
-        (0x0A00, 0x0BE0, 0x0DAA),
-        (0x20, 0x58, 0xA0),
-        (0x400, 0x400, 0x400, 0x400, 0x3A0, 0x350, 0x400, 0x370, 0x300),
+        (0x0A00, 0x0BC0, 0x0DAA),
+        (0x20, 0x50, 0x90),
+        (0x400, 0x400, 0x400, 0x400, 0x388, 0x330, 0x400, 0x348, 0x2F0),
     ),
     # Zero ABL in SDR (<= 0x0A00), tapering smoothly at high DBV (0x0C80 / 0x0F80) so small
     # highlights stay 1.0x while full white caps safely near ~460-500 nits.
@@ -1158,6 +1160,8 @@ MEASURED_LIGHT = ((0x0005, 0.86), (0x0015, 0.96), (0x002A, 0.98), (0x0051, 1.38)
                   # at the old top (the phone and the camera agree on the shape, not the level). Below 0x0A00
                   # E0 follows the same curve as 61. To be replaced by a camera run on E38.
                   (0x0B00, 566.0), (0x0C00, 656.0))
+# Extended Band-1 peak point for --irc-abl (HW-verified bar-free on full white at 0x0DAA with 8B).
+MEASURED_LIGHT_BAND1 = MEASURED_LIGHT + ((DBV_BAND1_MAX, 800.0),)
 
 
 def measured_light(level, light=MEASURED_LIGHT):
@@ -1348,8 +1352,9 @@ def _ticks(ms):
     return value
 
 
-def brightness_table(gamma=None, test_levels=False, top=DBV_MAX, bottom=DBV_MIN):
-    """Panel level (DCS 0x51) for each 512-millinit step, bottom to top (DBV_MIN and
+def brightness_table(gamma=None, test_levels=False, top=DBV_MAX, bottom=DBV_MIN,
+                     step=512, max_top=DBV_HBM1_SAFE):
+    """Panel level (DCS 0x51) for each `step`-millinit step, bottom to top (DBV_MIN and
     DBV_MAX unless --brightness-min / --brightness-max).
 
     gamma None (Fix v2): a straight line over 1..MAX_NITS, the same feel as the
@@ -1363,22 +1368,28 @@ def brightness_table(gamma=None, test_levels=False, top=DBV_MAX, bottom=DBV_MIN)
     kept within bottom..top. gamma (MEASURED, N): the driver's maximum is N
     nits and its range is stretched to the light at `top`, still a straight
     line (for a top brighter than the table's 524 nits)."""
-    if not DBV_MAX <= top <= DBV_HBM1_SAFE:
+    if step not in (512, 1024):
+        raise PatchError(f"brightness table step must be 512 or 1024, not {step}")
+    if not DBV_MAX <= top <= max_top:
         raise PatchError(f"--brightness-max must be {DBV_MAX:#06x}-{DBV_PANEL_CAP:#06x} "
-                         f"(up to {DBV_HBM1_SAFE:#06x} with --hbm1)")
+                         f"(up to {max_top:#06x} with --hbm1"
+                         + (" and --irc-abl)" if max_top > DBV_HBM1_SAFE else ")"))
     if not DBV_PANEL_FLOOR <= bottom <= DBV_MIN:
         raise PatchError(f"--brightness-min must be {DBV_PANEL_FLOOR:#06x}-{DBV_MIN:#06x}")
+    if test_levels and step != 512:
+        raise PatchError("--brightness-test-levels needs the 512-millinit table (--edid-peak < 524)")
+    light_curve = MEASURED_LIGHT_BAND1 if top > DBV_HBM1_SAFE else MEASURED_LIGHT
     low, high = 1000, MAX_NITS * 1000
     table = []
     for i in range(BL_TABLE_ENTRIES):
         # highest level this entry stands for, so full brightness reaches DBV_MAX
-        level = min(max(i * 512 + 511, low), high)
+        level = min(max(i * step + step - 1, low), high)
         fraction = (level - low) / (high - low)
         if gamma == MEASURED or (isinstance(gamma, tuple) and gamma[0] == MEASURED):
             # (MEASURED, driver maximum in nits): the driver's range maps onto 0..the light at `top`, a
             # straight line (E38: the top gives more light than the table's 524 nits can name)
-            scale = measured_light(top) / gamma[1] if isinstance(gamma, tuple) else 1.0
-            table.append(min(top, max(bottom, measured_level((i * 512 + 256) / 1000 * scale))))
+            scale = measured_light(top, light_curve) / gamma[1] if isinstance(gamma, tuple) else 1.0
+            table.append(min(top, max(bottom, measured_level((i * step + step // 2) / 1000 * scale, light_curve))))
         elif gamma is None:
             table.append(bottom + round(fraction * (top - bottom)))
         else:
@@ -1394,9 +1405,47 @@ def brightness_table(gamma=None, test_levels=False, top=DBV_MAX, bottom=DBV_MIN)
     return table
 
 
-def _brightness_asm(gamma=None, test_levels=False, top=DBV_MAX, raw=False, bottom=DBV_MIN):
+def _brightness_asm(gamma=None, test_levels=False, top=DBV_MAX, raw=False, bottom=DBV_MIN,
+                    step=512, max_top=DBV_HBM1_SAFE):
     """(code after the state machine, routines). bl_send is a leaf: it calls
     nothing and leaves R0, R4 and R5 alone, so it fits where wait_tick does."""
+    if step == 512:
+        lookup = """                mov   a, r2
+                jnz   bl_clamp
+                mov   a, r3
+                anl   a, #0xf8
+                jz    bl_lookup
+    bl_clamp:   mov   r3, #0x07                     ; above the table: last entry
+                mov   r6, #0xff
+    bl_lookup:  mov   a, r6                         ; table + 2 * (level >> 9)
+                anl   a, #0xfe
+                add   a, #low(bl_table)
+                mov   dpl, a
+                mov   a, r3
+                addc  a, #high(bl_table)
+                mov   dph, a"""
+    elif step == 1024:
+        lookup = """                mov   a, r2
+                jnz   bl_clamp
+                mov   a, r3
+                anl   a, #0xf0
+                jz    bl_lookup
+    bl_clamp:   mov   r3, #0x0f                     ; above the table: last entry
+                mov   r6, #0xff
+    bl_lookup:  mov   a, r3                         ; table + 2 * (level >> 10)
+                clr   c
+                rrc   a
+                mov   r3, a
+                mov   a, r6
+                rrc   a
+                anl   a, #0xfe
+                add   a, #low(bl_table)
+                mov   dpl, a
+                mov   a, r3
+                addc  a, #high(bl_table)
+                mov   dph, a"""
+    else:
+        raise PatchError(f"brightness table step must be 512 or 1024, not {step}")
     poll = f"""
                 mov   dptr, #{BL_CONTROL:#06x}
                 movx  a, @dptr
@@ -1454,20 +1503,7 @@ def _brightness_asm(gamma=None, test_levels=False, top=DBV_MAX, raw=False, botto
                 mov   r6, a
                 sjmp  bl_out
     bl_table_level:""" if raw else ""}
-                mov   a, r2
-                jnz   bl_clamp
-                mov   a, r3
-                anl   a, #0xf8
-                jz    bl_lookup
-    bl_clamp:   mov   r3, #0x07                     ; above the table: last entry
-                mov   r6, #0xff
-    bl_lookup:  mov   a, r6                         ; table + 2 * (level >> 9)
-                anl   a, #0xfe
-                add   a, #low(bl_table)
-                mov   dpl, a
-                mov   a, r3
-                addc  a, #high(bl_table)
-                mov   dph, a
+{lookup}
                 clr   a
                 movc  a, @a+dptr
                 mov   r6, a
@@ -1504,7 +1540,7 @@ def _brightness_asm(gamma=None, test_levels=False, top=DBV_MAX, raw=False, botto
                 ljmp  rs_fifo
     """
     table = "bl_table:\n" + "\n".join(
-        "    db " + ", ".join(f"{v >> 8:#04x}, {v & 0xFF:#04x}" for v in brightness_table(gamma, test_levels, top, bottom)[i:i + 8])
+        "    db " + ", ".join(f"{v >> 8:#04x}, {v & 0xFF:#04x}" for v in brightness_table(gamma, test_levels, top, bottom, step, max_top)[i:i + 8])
         for i in range(0, BL_TABLE_ENTRIES, 8))
     return poll, routines + table
 
@@ -3285,7 +3321,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
                         probe=False, scaler=False, dsc=False, reads=False, dimming=True, writes=False,
                         osc=None, test_levels=False, diag=False, top=DBV_MAX, raw=False, tests=False,
                         bottom=DBV_MIN, elvss=None, harden=False, wake_fixes=False,
-                        ec_timeout_ms=EC_TIMEOUT_MS, irc_abl=None):
+                        ec_timeout_ms=EC_TIMEOUT_MS, irc_abl=None, bl_step=512, max_top=DBV_HBM1_SAFE):
     if irc_abl is not None:
         parse_irc_abl(irc_abl)
         if not (start and sleep):
@@ -3340,7 +3376,7 @@ def patch_panel_restart(image: Image, fast=False, brightness=False, follow=False
 """
     a4_else = "sm_a5_jump" if follow else "sm_done"
     a5_jump = "sm_a5_jump: ljmp  sm_a5" if follow else ""
-    after, routines = _brightness_asm(gamma, test_levels, top, raw, bottom) if brightness else (f"ljmp  {MAIN_LOOP_TARGET:#06x}", "")
+    after, routines = _brightness_asm(gamma, test_levels, top, raw, bottom, bl_step, max_top) if brightness else (f"ljmp  {MAIN_LOOP_TARGET:#06x}", "")
     bl_dispatch = f"""cjne  r1, #{BL_RECORD:#04x}, rs_notbl
                 ljmp  rs_bl
     rs_notbl:   """ if brightness else ""
@@ -3934,13 +3970,16 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
             raise PatchError("--elvss-offset needs --hbm1 (tested only with 53 E0)")
         if elvss_offset not in ELVSS_OFFSETS:
             raise PatchError(f"--elvss-offset must be 0x84-0x8C, not {elvss_offset:#04x}")
+    max_top = DBV_BAND1_MAX if (hbm1 and irc_abl is not None) else DBV_HBM1_SAFE
     if brightness_max is not None and brightness_max > DBV_PANEL_CAP and not hbm1:
         raise PatchError(f"--brightness-max above {DBV_PANEL_CAP:#06x} needs --hbm1 (53 61 caps the panel there)")
     if brightness_max is not None or brightness_min is not None:
         brightness_table(top=DBV_MAX if brightness_max is None else brightness_max,
-                         bottom=DBV_MIN if brightness_min is None else brightness_min)   # checks the ranges
+                         bottom=DBV_MIN if brightness_min is None else brightness_min,
+                         max_top=max_top)   # checks the ranges
     if brightness_gamma is not None and not 1.0 <= brightness_gamma <= 3.0:
         raise PatchError("--brightness-gamma must be 1.0-3.0")
+    bl_step = 512
     if brightness_measured:
         if not native_brightness:
             raise PatchError("--brightness-measured needs --native-brightness")
@@ -3949,10 +3988,17 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
         brightness_gamma = MEASURED
         if edid_peak is not None:     # the driver's maximum follows the EDID's peak
             peak = driver_max_nits(edid_peak_code(edid_peak))
-            if peak * 1000 >= BL_TABLE_ENTRIES * 512:
+            if peak * 1000 < BL_TABLE_ENTRIES * 512:
+                bl_step = 512
+            elif irc_abl is not None and peak * 1000 < BL_TABLE_ENTRIES * 1024:
+                bl_step = 1024
+            else:
+                cap_nits = (BL_TABLE_ENTRIES * (1024 if irc_abl is not None else 512)) // 1000
                 raise PatchError(f"--edid-peak {edid_peak:g} gives the driver {peak} nits: the table covers "
-                                 f"{BL_TABLE_ENTRIES * 512 // 1000}")
+                                 f"{cap_nits}")
             brightness_gamma = (MEASURED, peak)
+    if brightness_test_levels and bl_step != 512:
+        raise PatchError("--brightness-test-levels needs the 512-millinit table (--edid-peak < 524)")
     if follow_panel_enable and not advertise_oled:
         raise PatchError("--follow-panel-enable needs --advertise-oled (the driver must send the signal)")
     if native_brightness and not panel_restart:
@@ -4005,7 +4051,7 @@ def build(base: bytes, version_build=None, probe_counters=False, panel_restart=F
                                              elvss=elvss_offset, harden=hardening,
                                              wake_fixes=wake_fixes,
                                              ec_timeout_ms=STOCK_EC_TIMEOUT_MS if own_panel_table else EC_TIMEOUT_MS,
-                                             irc_abl=irc_abl)   # + counters
+                                             irc_abl=irc_abl, bl_step=bl_step, max_top=max_top)   # + counters
     elif probe_counters:
         patch_probe_counters(image)
     if native_brightness:
@@ -4117,7 +4163,8 @@ def main(argv=None):
                              "Fix v3.6 uses 0x0005, where the panel stops getting dimmer)")
     parser.add_argument("--hbm1", action="store_true",
                         help=f"E38: every start-up and wake sends 53 E0 (HBM1 area, as AYN/Linux) instead of 53 61, "
-                             f"so the panel gets brighter above 0x0A00; --brightness-max up to {DBV_HBM1_SAFE:#06x}")
+                             f"so the panel gets brighter above 0x0A00; --brightness-max up to {DBV_HBM1_SAFE:#06x} "
+                             f"({DBV_BAND1_MAX:#06x} with --irc-abl)")
     parser.add_argument("--brightness-measured", action="store_true",
                         help="E38: the table sends the level that gives the asked-for light (camera-measured), "
                              "so the driver's millinits are real")
@@ -4147,8 +4194,8 @@ def main(argv=None):
     parser.add_argument("--edid-colour", choices=("measured",),
                         help="with --own-edid: the EDID's colour data from the Gamescope script's measured set")
     parser.add_argument("--edid-peak", type=float, metavar="NITS",
-                        help=f"with --own-edid: the EDID's peak brightness (r04: 496.7; E38: {EDID_PEAK_E38}); "
-                             "the driver's brightness maximum follows it")
+                        help=f"with --own-edid: the EDID's peak brightness (r04: 496.7; E38: {EDID_PEAK_E38}; "
+                             "up to 1047 with --irc-abl 1024-mN table); the driver's brightness maximum follows it")
     parser.add_argument("--elvss-offset", type=lambda t: int(t, 16), metavar="HEX",
                         help="with --hbm1: every wake's 51 carries this ELVSS offset (84-8C; E40: 8B)")
     parser.add_argument("--wake-fixes", action="store_true",
