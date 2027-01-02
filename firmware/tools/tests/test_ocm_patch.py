@@ -4875,34 +4875,34 @@ class IrcAblPrototype(unittest.TestCase):
         self.assertEqual(run_bl((ocm_patch.RAW_MARK << 24) | 0x0DAA), 0x0DAA)
 
     def test_hdr_band1_b7_remap_off_and_two_step_soft_wake(self):
-        opts = dict(self.BASE_OPTS, irc_abl="hdr-band1", brightness_max=0x0DAA,
-                    edid_peak=900, name="DeckSight v3.8hdr")
+        opts = dict(self.BASE_OPTS, irc_abl="hdr-band1", brightness_max=0x0C38,
+                    edid_peak=780, name="DeckSight v3.8hdr")
         img = ocm_patch.build(self.stock, **opts)
         data = img.finish()
         self.assertEqual(bridge.check_image(data), [])
         self.assertGreater(img.free, 8000)
-        self.assertEqual(ocm_patch.edid_peak_code(900), 133)
-        self.assertEqual(ocm_patch.driver_max_nits(133), 896)
+        self.assertEqual(ocm_patch.edid_peak_code(780), 127)
+        self.assertEqual(ocm_patch.driver_max_nits(127), 784)
 
         expected = self._expected_packets("hdr-band1")
         self.assertEqual(expected[1], (0x39, 0x0839, bytes.fromhex("b7f2c0c01b1b0000")))
-        self.assertEqual(expected[2], (0x39, 0x0739, bytes.fromhex("c2027002f0036a00")))
+        self.assertEqual(expected[2], (0x39, 0x0739, bytes.fromhex("c2026802bc030e00")))
         self.assertEqual(expected[3], (0x39, 0x0439, bytes.fromhex("c33068b0")))
 
-        # Wake at 100% brightness (896_000 mN -> 0x0DAA): pre-29h capped at 0x0900, post-29h full 0x0DAA
-        pkts, max_sp, _ = self._run_table(img, asleep=1, bl_level=896_000)
+        # Wake at 100% brightness (784_000 mN -> 0x0C38): pre-29h capped at 0x0900, post-29h full 0x0C38
+        pkts, max_sp, _ = self._run_table(img, asleep=1, bl_level=784_000)
         self.assertLessEqual(max_sp, 0xEF + 8)
         start = pkts.index((0x15, 0x0C9F15, b""))
         self.assertEqual(pkts[start:start + len(expected)], expected)
         self.assertEqual(pkts[-3:], [
             (0x39, 0x0339, bytes([0x51, 0x09, 0x00, 0x00])),
             (0x05, 0x2905, b""),
-            (0x39, 0x0339, bytes([0x51, 0x0D, 0xAA, 0x00])),
+            (0x39, 0x0339, bytes([0x51, 0x0C, 0x38, 0x00])),
         ])
 
         # Wake at dim night brightness (50_000 mN, DBV < 0x0900): no bright flash, same DBV pre- and post-29h
         dim_table = ocm_patch.brightness_table(
-            gamma=(ocm_patch.MEASURED, 896), top=0x0DAA, bottom=0x0005,
+            gamma=(ocm_patch.MEASURED, 784), top=0x0C38, bottom=0x0005,
             step=1024, max_top=ocm_patch.DBV_BAND1_MAX,
         )
         dim_dbv = dim_table[50_000 >> 10]
@@ -4918,9 +4918,9 @@ class IrcAblPrototype(unittest.TestCase):
         cpu.xdata = bytearray(0x10000)
         cpu.xdata[ocm_patch.ENABLE] = 0
         cpu.xdata[ocm_patch.BL_CONTROL] = 1
-        cpu.xdata[ocm_patch.BL_LEVEL:ocm_patch.BL_LEVEL + 4] = (896_000).to_bytes(4, "little")
+        cpu.xdata[ocm_patch.BL_LEVEL:ocm_patch.BL_LEVEL + 4] = (784_000).to_bytes(4, "little")
         cpu.call(img.labels["bl_send"], 50_000)
-        self.assertEqual(bytes(cpu.xdata[0xC070:0xC074]), bytes([0x51, 0x0D, 0xAA, 0x00]))
+        self.assertEqual(bytes(cpu.xdata[0xC070:0xC074]), bytes([0x51, 0x0C, 0x38, 0x00]))
 
 
 def wanted(case):

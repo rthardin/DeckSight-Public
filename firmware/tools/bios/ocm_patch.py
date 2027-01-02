@@ -664,12 +664,12 @@ IRC_ABL_PRESETS = {
         (0x20, 0x40, 0x80),
         (0x400, 0x400, 0x400, 0x400, 0x400, 0x400, 0x400, 0x300, 0x200),
     ),
-    # B7 Data Remap OFF (~+13.3% linear light -> ~900-922 nits peak in Band 1), shifted APL taper
-    # (19% / 41% / 69%), and strictly monotonic full-white ramp (467 -> 475 -> 481 nits, zero dip).
+    # B7 Data Remap OFF (~778 nits peak at 0x0C38, ~4.3% under 60 Hz 0%->100% bar edge), shifted APL
+    # (19% / 41% / 69%), and strictly monotonic full white (447 -> 453 -> 467 nits, zero dip).
     "hdr-band1": (
-        (0x09C0, 0x0BC0, 0x0DAA),
+        (0x09A0, 0x0AF0, 0x0C38),
         (0x30, 0x68, 0xB0),
-        (0x400, 0x400, 0x400, 0x400, 0x39C, 0x34C, 0x400, 0x354, 0x2FA),
+        (0x400, 0x400, 0x400, 0x400, 0x3AC, 0x36A, 0x400, 0x374, 0x32C),
     ),
     # Zero ABL in SDR (<= 0x0A00), tapering smoothly at high DBV (0x0C80 / 0x0F80) so small
     # highlights stay 1.0x while full white caps safely near ~460-500 nits.
