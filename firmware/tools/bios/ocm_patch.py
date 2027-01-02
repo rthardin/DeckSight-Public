@@ -701,7 +701,7 @@ def _irc_abl_asm(spec):
     54-byte flat gain tables C6-CE (36 identical 11-bit taps each), enables
     IRC-GC (C0 = 0x01), and restores page 1 (9F 01). Preserves R4/R5."""
     dbv_sets, apl_sets, gains = parse_irc_abl(spec)
-    c2_bytes = bytes(b for d in dbv_sets for b in (((d >> 1) >> 8) & 0x07, (d >> 1) & 0xFF))
+    c2_bytes = bytes(b for d in dbv_sets for b in (((d >> 2) >> 8) & 0x07, (d >> 2) & 0xFF))
     c3_bytes = bytes(apl_sets)
     c2_padded = (bytes([0xC2]) + c2_bytes + b"\0")
     c3_padded = (bytes([0xC3]) + c3_bytes)

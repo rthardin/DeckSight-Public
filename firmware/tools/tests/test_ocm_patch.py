@@ -4671,7 +4671,7 @@ class IrcAblPrototype(unittest.TestCase):
     def _expected_packets(spec):
         dbv_sets, apl_sets, gains = ocm_patch.parse_irc_abl(spec)
         pkts = [(0x15, 0x0C9F15, b"")]
-        c2 = bytes([0xC2]) + bytes(b for d in dbv_sets for b in (((d >> 1) >> 8) & 0x07, (d >> 1) & 0xFF))
+        c2 = bytes([0xC2]) + bytes(b for d in dbv_sets for b in (((d >> 2) >> 8) & 0x07, (d >> 2) & 0xFF))
         pkts.append((0x39, 0x0739, c2.ljust(8, b"\0")))
         c3 = bytes([0xC3]) + bytes(apl_sets)
         pkts.append((0x39, 0x0439, c3))
@@ -4786,6 +4786,8 @@ class IrcAblPrototype(unittest.TestCase):
                     self.assertLessEqual(max_sp, 0xEF + 8)
                     start = pkts.index((0x15, 0x0C9F15, b""))
                     self.assertEqual(pkts[start:start + len(expected)], expected)
+                    if spec == "hdr":
+                        self.assertEqual(pkts[start + 1], (0x39, 0x0739, bytes.fromhex("c20280032003e000")))
                     self.assertEqual(pkts[-1], (0x05, 0x2905, b""))
 
     def test_panel_writes_override_after_irc_abl(self):
